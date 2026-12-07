@@ -1,0 +1,128 @@
+--- a/drivers/net/wireless/ath/wcn36xx/main.c
++++ b/drivers/net/wireless/ath/wcn36xx/main.c
+@@ -526,10 +526,21 @@
+ 		break;
+ 	case WLAN_CIPHER_SUITE_CCMP:
+ 		vif_priv->encrypt_type = WCN36XX_HAL_ED_CCMP;
++		if (cmd == SET_KEY)
++			key_conf->flags |= IEEE80211_KEY_FLAG_SW_MGMT_TX;
+ 		break;
+ 	case WLAN_CIPHER_SUITE_TKIP:
+ 		vif_priv->encrypt_type = WCN36XX_HAL_ED_TKIP;
+ 		break;
++	case WLAN_CIPHER_SUITE_AES_CMAC:
++	case WLAN_CIPHER_SUITE_BIP_CMAC_256:
++	case WLAN_CIPHER_SUITE_BIP_GMAC_128:
++	case WLAN_CIPHER_SUITE_BIP_GMAC_256:
++		/* Handle BIP/IGTK in mac80211 software */
++		if (cmd == SET_KEY)
++			vif_priv->has_igtk = true;
++		ret = -EOPNOTSUPP;
++		goto out;
+ 	default:
+ 		wcn36xx_err("Unsupported key type 0x%x\n",
+ 			      key_conf->cipher);
+@@ -839,6 +850,8 @@
+ 			wcn36xx_smd_set_link_st(wcn, bss_conf->bssid, vif->addr,
+ 						WCN36XX_HAL_LINK_IDLE_STATE);
+ 			vif_priv->encrypt_type = WCN36XX_HAL_ED_NONE;
++			vif_priv->rekey_data.valid = false;
++			vif_priv->has_igtk = false;
+ 		}
+ 	}
+ 
+@@ -906,6 +919,8 @@
+ 				    vif->addr,
+ 				    vif->cfg.aid);
+ 			vif_priv->sta_assoc = false;
++			vif_priv->rekey_data.valid = false;
++			vif_priv->has_igtk = false;
+ 			wcn36xx_smd_set_link_st(wcn,
+ 						bss_conf->bssid,
+ 						vif->addr,
+@@ -1101,15 +1116,19 @@
+ 
+ 	vif = wcn36xx_get_first_assoc_vif(wcn);
+ 	if (vif) {
++		struct wcn36xx_vif *vif_priv = wcn36xx_vif_to_priv(vif);
++
+ 		ret = wcn36xx_smd_arp_offload(wcn, vif, true);
+ 		if (ret)
+ 			goto out;
+ 		ret = wcn36xx_smd_ipv6_ns_offload(wcn, vif, true);
+ 		if (ret)
+ 			goto out;
+-		ret = wcn36xx_smd_gtk_offload(wcn, vif, true);
+-		if (ret)
+-			goto out;
++		if (vif_priv->rekey_data.valid && !vif_priv->has_igtk) {
++			ret = wcn36xx_smd_gtk_offload(wcn, vif, true);
++			if (ret)
++				goto out;
++		}
+ 		ret = wcn36xx_smd_set_power_params(wcn, true);
+ 		if (ret)
+ 			goto out;
+@@ -1137,10 +1156,14 @@
+ 	mutex_lock(&wcn->conf_mutex);
+ 	vif = wcn36xx_get_first_assoc_vif(wcn);
+ 	if (vif) {
++		struct wcn36xx_vif *vif_priv = wcn36xx_vif_to_priv(vif);
++
+ 		wcn36xx_smd_host_resume(wcn);
+ 		wcn36xx_smd_set_power_params(wcn, false);
+-		wcn36xx_smd_gtk_offload_get_info(wcn, vif);
+-		wcn36xx_smd_gtk_offload(wcn, vif, false);
++		if (vif_priv->rekey_data.valid && !vif_priv->has_igtk) {
++			wcn36xx_smd_gtk_offload_get_info(wcn, vif);
++			wcn36xx_smd_gtk_offload(wcn, vif, false);
++		}
+ 		wcn36xx_smd_ipv6_ns_offload(wcn, vif, false);
+ 		wcn36xx_smd_arp_offload(wcn, vif, false);
+ 	}
+@@ -1417,6 +1440,10 @@
+ 		WLAN_CIPHER_SUITE_WEP104,
+ 		WLAN_CIPHER_SUITE_TKIP,
+ 		WLAN_CIPHER_SUITE_CCMP,
++		WLAN_CIPHER_SUITE_AES_CMAC,
++		WLAN_CIPHER_SUITE_BIP_CMAC_256,
++		WLAN_CIPHER_SUITE_BIP_GMAC_128,
++		WLAN_CIPHER_SUITE_BIP_GMAC_256,
+ 	};
+ 
+ 	ieee80211_hw_set(wcn->hw, TIMING_BEACON_ONLY);
+@@ -1426,6 +1453,7 @@
+ 	ieee80211_hw_set(wcn->hw, HAS_RATE_CONTROL);
+ 	ieee80211_hw_set(wcn->hw, SINGLE_SCAN_ON_ALL_BANDS);
+ 	ieee80211_hw_set(wcn->hw, REPORTS_TX_ACK_STATUS);
++	ieee80211_hw_set(wcn->hw, MFP_CAPABLE);
+ 
+ 	wcn->hw->wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION) |
+ 		BIT(NL80211_IFTYPE_AP) |
+--- a/drivers/net/wireless/ath/wcn36xx/txrx.c
++++ b/drivers/net/wireless/ath/wcn36xx/txrx.c
+@@ -355,9 +355,11 @@
+ 	status.antenna = 1;
+ 	status.flag = 0;
+ 	status.rx_flags = 0;
+-	status.flag |= RX_FLAG_IV_STRIPPED |
+-		       RX_FLAG_MMIC_STRIPPED |
+-		       RX_FLAG_DECRYPTED;
++	if (ieee80211_is_data(hdr->frame_control) &&
++	    ieee80211_has_protected(hdr->frame_control))
++		status.flag |= RX_FLAG_IV_STRIPPED |
++			       RX_FLAG_MMIC_STRIPPED |
++			       RX_FLAG_DECRYPTED;
+ 
+ 	wcn36xx_dbg(WCN36XX_DBG_RX, "status.flags=%x\n", status.flag);
+ 
+--- a/drivers/net/wireless/ath/wcn36xx/wcn36xx.h
++++ b/drivers/net/wireless/ath/wcn36xx/wcn36xx.h
+@@ -149,6 +149,7 @@
+ 		__le64 replay_ctr;
+ 		bool valid;
+ 	} rekey_data;
++	bool has_igtk;
+ 
+ 	struct list_head sta_list;
+ 
